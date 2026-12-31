@@ -137,18 +137,21 @@ class TransactionController extends Controller
         $status = (string) $payload['transaction_status'];
         $nominal = (float) $payload['gross_amount'];
 
-        [$kode, $badan] = DB::transaction(function () use ($transactionId, $status, $nominal, $payload) {
+        [$kode, $badan] = DB::transaction(function () use ($transactionId, $status, $payload) {
             $transaction = Transaction::whereKey($transactionId)->lockForUpdate()->first();
 
             if (! $transaction) {
                 return [404, ['error' => 'Transaksi tidak ditemukan']];
             }
 
-            if (abs($nominal - (float) $transaction->amount) > 0.01) {
+            $nominalSen = (int) round(((float) $payload['gross_amount']) * 100);
+            $tagihanSen = (int) round(((float) $transaction->amount) * 100);
+
+            if ($nominalSen !== $tagihanSen) {
                 Log::warning('Midtrans: nominal notifikasi tidak cocok', [
                     'order_id' => $payload['order_id'],
-                    'gross_amount' => $nominal,
-                    'amount' => (float) $transaction->amount,
+                    'gross_amount' => $payload['gross_amount'],
+                    'amount' => $transaction->amount,
                 ]);
 
                 return [200, ['status' => 'diabaikan', 'alasan' => 'nominal tidak cocok']];

@@ -108,6 +108,36 @@ class MidtransWebhookTest extends TestCase
         $this->assertSame(5, $this->stok($transaksi));
     }
 
+    public function test_selisih_satu_sen_ditolak_pada_nominal_kecil(): void
+    {
+        $transaksi = $this->transaksi(['amount' => 10000]);
+
+        $this->kirim($transaksi, 'settlement', ['gross_amount' => '10000.01'])->assertOk();
+
+        $this->assertSame('PENDING', $transaksi->fresh()->status);
+        $this->assertSame(5, $this->stok($transaksi));
+    }
+
+    public function test_selisih_satu_sen_ditolak_pada_nominal_besar(): void
+    {
+        $transaksi = $this->transaksi(['amount' => 20000]);
+
+        $this->kirim($transaksi, 'settlement', ['gross_amount' => '20000.01'])->assertOk();
+
+        $this->assertSame('PENDING', $transaksi->fresh()->status);
+        $this->assertSame(5, $this->stok($transaksi));
+    }
+
+    public function test_nominal_sama_tetap_diterima_pada_nominal_besar(): void
+    {
+        $transaksi = $this->transaksi(['amount' => 20000]);
+
+        $this->kirim($transaksi, 'settlement', ['gross_amount' => '20000.00'])->assertOk();
+
+        $this->assertSame('SUCCESS', $transaksi->fresh()->status);
+        $this->assertSame(4, $this->stok($transaksi));
+    }
+
     public function test_cancel_setelah_sukses_mengembalikan_stok(): void
     {
         $transaksi = $this->transaksi();
