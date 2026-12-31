@@ -7,8 +7,8 @@ use Illuminate\Database\Eloquent\Model;
 class Transaction extends Model
 {
     protected $fillable = [
-        'user_id', 'product_type', 'product_id', 'amount', 'target_number', 
-        'delivery_option', 'status', 'snap_token', 'payment_type'
+        'user_id', 'customer_name', 'product_type', 'product_id', 'amount', 'target_number', 
+        'delivery_option', 'status', 'snap_token', 'payment_type', 'is_pos'
     ];
 
     public function user()
