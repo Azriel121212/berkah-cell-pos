@@ -6,8 +6,12 @@ use App\Models\DigitalProduct;
 use App\Models\PhysicalProduct;
 use App\Models\Transaction;
 use Illuminate\Http\Request;
-use Inertia\Inertia;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Inertia\Inertia;
+use Midtrans\Config;
+use Midtrans\Snap;
 
 class TransactionController extends Controller
 {
@@ -45,14 +49,14 @@ class TransactionController extends Controller
         ]);
 
         // Setup Midtrans
-        \Midtrans\Config::$serverKey = config('services.midtrans.server_key');
-        \Midtrans\Config::$isProduction = config('services.midtrans.is_production');
-        \Midtrans\Config::$isSanitized = true;
-        \Midtrans\Config::$is3ds = true;
+        Config::$serverKey = config('services.midtrans.server_key');
+        Config::$isProduction = config('services.midtrans.is_production');
+        Config::$isSanitized = true;
+        Config::$is3ds = true;
 
         $params = [
             'transaction_details' => [
-                'order_id' => 'TRX-' . $transaction->id . '-' . time(),
+                'order_id' => 'TRX-'.$transaction->id.'-'.time(),
                 'gross_amount' => $transaction->amount,
             ],
             'customer_details' => [
@@ -65,19 +69,20 @@ class TransactionController extends Controller
                     'price' => $product->price,
                     'quantity' => 1,
                     'name' => substr($product->name, 0, 50),
-                ]
-            ]
+                ],
+            ],
         ];
 
         try {
-            $snapToken = \Midtrans\Snap::getSnapToken($params);
+            $snapToken = Snap::getSnapToken($params);
             $transaction->update(['snap_token' => $snapToken]);
-            
+
             // Redirect to a payment page or return the token to frontend
             return redirect()->route('transactions.show', $transaction->id);
         } catch (\Exception $e) {
             $transaction->delete();
-            return back()->with('error', 'Gagal membuat transaksi: Pastikan API Key Midtrans Anda valid. Error: ' . $e->getMessage());
+
+            return back()->with('error', 'Gagal membuat transaksi: Pastikan API Key Midtrans Anda valid. Error: '.$e->getMessage());
         }
     }
 
@@ -102,6 +107,7 @@ class TransactionController extends Controller
             ->get()
             ->map(function ($trx) {
                 $trx->product = $trx->product;
+
                 return $trx;
             });
 
@@ -112,45 +118,116 @@ class TransactionController extends Controller
 
     public function webhook(Request $request)
     {
-        \Midtrans\Config::$serverKey = config('services.midtrans.server_key');
-        \Midtrans\Config::$isProduction = config('services.midtrans.is_production');
+        $payload = $request->json()->all();
 
-        try {
-            $notif = new \Midtrans\Notification();
-        } catch (\Exception $e) {
-            return response()->json(['error' => 'Invalid signature'], 400);
-        }
-
-        $transactionStatus = $notif->transaction_status;
-        $orderIdFull = $notif->order_id;
-        // orderIdFull is TRX-ID-TIME
-        $parts = explode('-', $orderIdFull);
-        $transactionId = $parts[1] ?? null;
-
-        $transaction = Transaction::find($transactionId);
-        if (!$transaction) {
-            return response()->json(['error' => 'Transaction not found'], 404);
-        }
-
-        if ($transactionStatus == 'capture' || $transactionStatus == 'settlement') {
-            $transaction->status = 'SUCCESS';
-            $transaction->payment_type = $notif->payment_type;
-            
-            // If physical product, reduce stock
-            if ($transaction->product_type === 'physical') {
-                $product = PhysicalProduct::find($transaction->product_id);
-                if ($product) {
-                    $product->decrement('stock');
-                }
+        foreach (['order_id', 'transaction_status', 'status_code', 'gross_amount', 'signature_key'] as $kunci) {
+            if (! isset($payload[$kunci]) || $payload[$kunci] === '') {
+                return response()->json(['error' => 'Payload tidak lengkap'], 400);
             }
-        } elseif ($transactionStatus == 'cancel' || $transactionStatus == 'deny' || $transactionStatus == 'expire') {
-            $transaction->status = 'FAILED';
-        } elseif ($transactionStatus == 'pending') {
-            $transaction->status = 'PENDING';
         }
 
-        $transaction->save();
+        $serverKey = (string) config('services.midtrans.server_key');
+        $tandaTangan = hash('sha512', $payload['order_id'].$payload['status_code'].$payload['gross_amount'].$serverKey);
 
-        return response()->json(['status' => 'success']);
+        if ($serverKey === '' || ! hash_equals($tandaTangan, (string) $payload['signature_key'])) {
+            return response()->json(['error' => 'Tanda tangan tidak sah'], 400);
+        }
+
+        $transactionId = explode('-', (string) $payload['order_id'])[1] ?? null;
+        $status = (string) $payload['transaction_status'];
+        $nominal = (float) $payload['gross_amount'];
+
+        [$kode, $badan] = DB::transaction(function () use ($transactionId, $status, $payload) {
+            $transaction = Transaction::whereKey($transactionId)->lockForUpdate()->first();
+
+            if (! $transaction) {
+                return [404, ['error' => 'Transaksi tidak ditemukan']];
+            }
+
+            $nominalSen = (int) round(((float) $payload['gross_amount']) * 100);
+            $tagihanSen = (int) round(((float) $transaction->amount) * 100);
+
+            if ($nominalSen !== $tagihanSen) {
+                Log::warning('Midtrans: nominal notifikasi tidak cocok', [
+                    'order_id' => $payload['order_id'],
+                    'gross_amount' => $payload['gross_amount'],
+                    'amount' => $transaction->amount,
+                ]);
+
+                return [200, ['status' => 'diabaikan', 'alasan' => 'nominal tidak cocok']];
+            }
+
+            $sudahBayar = $transaction->status === 'SUCCESS';
+
+            if (in_array($status, ['capture', 'settlement'], true)) {
+                if ($sudahBayar) {
+                    return [200, ['status' => 'success', 'catatan' => 'notifikasi ulang diabaikan']];
+                }
+
+                $transaction->status = 'SUCCESS';
+                $transaction->payment_type = $payload['payment_type'] ?? null;
+                $transaction->save();
+                $this->kurangiStok($transaction);
+
+                return [200, ['status' => 'success']];
+            }
+
+            if (in_array($status, ['cancel', 'deny', 'expire'], true)) {
+                if ($sudahBayar) {
+                    $this->kembalikanStok($transaction);
+                }
+
+                $transaction->status = 'FAILED';
+                $transaction->save();
+
+                return [200, ['status' => 'success']];
+            }
+
+            if ($status === 'pending') {
+                if ($sudahBayar) {
+                    return [200, ['status' => 'success', 'catatan' => 'status sukses dipertahankan']];
+                }
+
+                $transaction->status = 'PENDING';
+                $transaction->payment_type = $payload['payment_type'] ?? $transaction->payment_type;
+                $transaction->save();
+
+                return [200, ['status' => 'success']];
+            }
+
+            Log::info('Midtrans: status tidak dikenal diabaikan', [
+                'status' => $status,
+                'order_id' => $payload['order_id'],
+            ]);
+
+            return [200, ['status' => 'diabaikan', 'alasan' => 'status tidak dikenal']];
+        });
+
+        return response()->json($badan, $kode);
+    }
+
+    private function kurangiStok(Transaction $transaction): void
+    {
+        if ($transaction->product_type !== 'physical') {
+            return;
+        }
+
+        $terpotong = PhysicalProduct::whereKey($transaction->product_id)->where('stock', '>=', 1)->decrement('stock');
+
+        if ($terpotong === 0) {
+            Log::warning('Stok habis saat pembayaran diterima', [
+                'transaction_id' => $transaction->id,
+                'product_id' => $transaction->product_id,
+            ]);
+        }
+    }
+
+    private function kembalikanStok(Transaction $transaction): void
+    {
+        if ($transaction->product_type !== 'physical') {
+            return;
+        }
+
+        PhysicalProduct::whereKey($transaction->product_id)->increment('stock');
     }
 }
